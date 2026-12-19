@@ -1,0 +1,981 @@
+/**
+ * 团队仓库同步引擎（Gitee 私有仓库当"追加式信箱"）。
+ *
+ * 仓库布局：
+ *   events/<nodeId>/<批次>.jsonl   事件批次（不可变；每台机器只写自己的目录）
+ *   objects/<hash>                 小内容（≤5MB）整文件
+ *   objects/<hash>/<i> + m         大内容分块 + 块清单
+ *   presence/<memberId>.json       在线心跳（唯一会更新的文件）
+ *
+ * 语义与 Hub 兼容模式一致：事件幂等落库、Lamport 排序、快照内容按需拉取、冲突与审批逻辑不变。
+ * 区别只在于传输：没有 SSE/长连接，靠轮询 + 写队列；Gitee 写入必须串行（并发提交会 400）。
+ *
+ * 加入快路径：拉事件后先保证**最新快照**的清单和内容可用（`pullOnce` 只等这一份），
+ * 历史快照内容在后台补齐，不阻塞新成员落地工作副本和第一次提交。
+ */
+import { sha256Hex } from '../platform/encoding.js';
+import { EV } from '../protocol/events.js';
+import { silentLogger } from '../core/log.js';
+                                                                   
+             
+                
+                  
+           
+              
+                
+            
+                              
+                                                          
+                                              
+import { BlobSync, manifestHashes,                    } from './blob.js';
+import { manifestsInEvent } from './client.js';
+import { CloudRepo } from './cloud-repo.js';
+import { PresenceTracker } from './presence.js';
+
+                                 
+                                       
+                                             
+  
+
+                                
+                       
+                    
+                 
+                   
+                          
+                     
+           
+               
+                        
+                  
+                                       
+                       
+                     
+                       
+                        
+  
+
+const DEFAULT_POLL_MS = 15_000;
+const DEFAULT_HEARTBEAT_MS = 20_000;
+const BASE_BACKOFF_MS = 1_000;
+const MAX_BACKOFF_MS = 30_000;
+const OWN_BATCH_EVENTS = 100;
+const OWN_BATCH_BYTES = 1_500_000;
+const EVENT_PREFIX = 'tp:events:';
+const PRESENCE_PREFIX = 'tp:presence:';
+/** 整文件上限：Gitee 单文件 50MB，5MB 整传最省请求；更大内容按 5MB 分块。 */
+const WHOLE_LIMIT = 5 * 1024 * 1024;
+
+/**
+ * 空内容的哈希。
+ * Gitee Contents API 拒绝空文件（HTTP 400「content is empty」），所以 0 字节内容**不写对象**：
+ * 空内容的哈希是固定的，本地 CAS 与远端都按这个哈希隐式还原，不占仓库空间。
+ */
+const EMPTY_HASH = sha256Hex(Buffer.alloc(0));
+
+function sleep(ms        )                {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function eventPathFromCommit(message        )                {
+  const first = message.split('\n')[0] ?? '';
+  if (!first.startsWith(EVENT_PREFIX)) return null;
+  const value = first.slice(EVENT_PREFIX.length).trim();
+  return value.startsWith('events/') ? value : null;
+}
+
+function presenceMemberFromCommit(message        )                {
+  const first = message.split('\n')[0] ?? '';
+  if (!first.startsWith(PRESENCE_PREFIX)) return null;
+  const value = first.slice(PRESENCE_PREFIX.length).trim();
+  return /^m_[A-Za-z0-9]+$/.test(value) ? value : null;
+}
+
+function isRecord(value         )                                   {
+  return typeof value === 'object' && value !== null;
+}
+
+/* --------------------------- 内容块传输 --------------------------- */
+
+class CloudBlobTransport                          {
+          repo           ;
+          store                  ;
+          keyPrefix        ;
+          log        ;
+
+  constructor(repo           , store                  , keyPrefix        , log        ) {
+    this.repo = repo;
+    this.store = store;
+    this.keyPrefix = keyPrefix;
+    this.log = log;
+  }
+
+          getMeta(key        )                {
+    try {
+      return typeof this.store.getMeta === 'function' ? this.store.getMeta(this.keyPrefix + key) : null;
+    } catch {
+      return null;
+    }
+  }
+
+          setMeta(key        , value        )       {
+    try {
+      if (typeof this.store.setMeta === 'function') this.store.setMeta(this.keyPrefix + key, value);
+    } catch {
+      // meta 写不进去不影响主流程（只会多一次探测/上传）
+    }
+  }
+
+  /** 写一个不可变对象；如果并发冲突但远端内容已经一致，视为成功。 */
+          async createImmutable(path        , data        , message        )                {
+    try {
+      await this.repo.createFile(path, data, message);
+    } catch (error) {
+      try {
+        const remote = await this.repo.readFile(path);
+        if (remote !== null && remote.equals(data)) return;
+      } catch {
+        // 远端也读不到就把原始错误抛出去
+      }
+      throw new Error(`写入内容对象 ${path}（${data.length} 字节）失败：${(error         ).message}`);
+    }
+  }
+
+  async putBlob(hash        , data        )                {
+    if (this.getMeta(hash) !== null) return;
+    if (data.length === 0) {
+      if (hash !== EMPTY_HASH) throw new Error(`空内容哈希不一致：${hash.slice(0, 12)}`);
+      this.setMeta(hash, 'empty');
+      return;
+    }
+    const limit = WHOLE_LIMIT;
+    if (data.length <= limit) {
+      await this.createImmutable(`objects/${hash}`, data, `tp:obj:${hash}`);
+      this.setMeta(hash, 'single');
+      return;
+    }
+    const chunkSize = limit;
+    const chunkCount = Math.ceil(data.length / chunkSize);
+    for (let index = 0; index < chunkCount; index += 1) {
+      const part = data.subarray(index * chunkSize, Math.min(data.length, (index + 1) * chunkSize));
+      await this.createImmutable(`objects/${hash}/${index}`, part, `tp:obj:${hash}:${index}`);
+    }
+    const meta = Buffer.from(JSON.stringify({ size: data.length, chunks: chunkCount }), 'utf8');
+    await this.createImmutable(`objects/${hash}/m`, meta, `tp:objm:${hash}`);
+    this.setMeta(hash, 'chunked');
+  }
+
+  async getBlob(hash        )                         {
+    if (hash === EMPTY_HASH) {
+      this.setMeta(hash, 'empty');
+      return Buffer.alloc(0);
+    }
+    const known = this.getMeta(hash);
+    try {
+      if (known !== 'chunked') {
+        const single = await this.repo.readFile(`objects/${hash}`);
+        if (single !== null) {
+          if (sha256Hex(single) === hash) {
+            this.setMeta(hash, 'single');
+            return single;
+          }
+          this.log.warn('团队仓库内容校验失败（整文件）', { hash: hash.slice(0, 12) });
+        }
+        if (known === 'single') return null;
+      }
+      const metaRaw = await this.repo.readFile(`objects/${hash}/m`);
+      if (metaRaw === null) return null;
+      let chunks = 0;
+      try {
+        const parsed = JSON.parse(metaRaw.toString('utf8'))                        ;
+        chunks = Number(parsed.chunks ?? 0);
+      } catch {
+        return null;
+      }
+      if (!Number.isFinite(chunks) || chunks <= 0 || chunks > 1024) return null;
+      const parts = await Promise.all(
+        Array.from({ length: chunks }, (_, index) => this.repo.readFile(`objects/${hash}/${index}`)),
+      );
+      if (parts.some((part) => part === null)) return null;
+      const data = Buffer.concat(parts            );
+      if (sha256Hex(data) !== hash) {
+        this.log.warn('团队仓库内容校验失败（分块）', { hash: hash.slice(0, 12) });
+        return null;
+      }
+      this.setMeta(hash, 'chunked');
+      return data;
+    } catch (error) {
+      this.log.warn('拉取团队仓库内容失败', { hash: hash.slice(0, 12), error: (error         ).message });
+      return null;
+    }
+  }
+
+  async hasBlobs(hashes          )                    {
+    // 空内容天然"远端已有"（对象不存在，由哈希隐含），不要再尝试上传。
+    return hashes.filter((hash) => hash === EMPTY_HASH || this.getMeta(hash) !== null);
+  }
+}
+
+/* --------------------------- 同步引擎 --------------------------- */
+
+export class CloudSyncClient                       {
+          options                  ;
+          repo           ;
+          store                  ;
+          eventLog          ;
+          cas     ;
+          log        ;
+          pollMs        ;
+          heartbeatMs        ;
+          baseBackoffMs        ;
+          maxBackoffMs        ;
+          now              ;
+
+          state                  = 'disconnected';
+          cursorValue = 0;
+          backoffMs        ;
+          running = false;
+          loopPromise                       = null;
+          heartbeatTimer                        = null;
+          listeners = new Set                            ();
+          blobSync          ;
+          presence                 ;
+          lastError                = null;
+          lastWriteError                = null;
+          reconnectCount = 0;
+
+          initialized = false;
+          initPromise                       = null;
+          branchValue                = null;
+          repoKey        ;
+          ownCursor = 0;
+          seeded = false;
+          seenFiles = new Set        ();
+          initialSyncDone = false;
+          pendingManifests = new Map                ();
+  /** 已收到、还没开始拉内容的快照事件：snapshotId -> event */
+          pendingSnapshotEvents = new Map                   ();
+  /** 正在拉内容的快照：snapshotId -> promise */
+          snapshotPulls = new Map                       ();
+  /** 已知的最新快照（Lamport 最大）；加入快路径只等它，不等历史 */
+          latestSnapshotId                = null;
+          latestSnapshotLamport = -1;
+          presenceShas = new Map                ();
+
+          chain                   = Promise.resolve();
+          waitResolve                      = null;
+          waitTimer                        = null;
+
+  constructor(options                  ) {
+    this.options = options;
+    this.store = options.store;
+    this.eventLog = options.eventLog;
+    this.cas = options.cas;
+    this.log = options.log ?? silentLogger();
+    this.pollMs = Math.max(200, options.pollMs ?? DEFAULT_POLL_MS);
+    this.heartbeatMs = Math.max(500, options.heartbeatMs ?? DEFAULT_HEARTBEAT_MS);
+    this.baseBackoffMs = options.retryBaseMs ?? BASE_BACKOFF_MS;
+    this.maxBackoffMs = options.maxBackoffMs ?? MAX_BACKOFF_MS;
+    this.now = options.now ?? Date.now;
+    this.backoffMs = this.baseBackoffMs;
+    this.cursorValue = options.store.getCursor(options.projectId);
+    this.repoKey = `${options.cloud.provider}:${options.cloud.owner}/${options.cloud.repo}`;
+    this.repo = new CloudRepo(options.cloud, { log: this.log.child('repo') });
+    const transport = new CloudBlobTransport(
+      this.repo,
+      this.store,
+      `cloud:${this.repoKey}:blob:`,
+      this.log.child('blob'),
+    );
+    this.blobSync = new BlobSync({ cas: options.cas, transport });
+    this.presence = new PresenceTracker({
+      projectId: options.projectId,
+      memberId: options.memberId,
+      heartbeatMs: this.heartbeatMs,
+      now: this.now,
+    });
+  }
+
+  get connection()                  {
+    return this.state;
+  }
+
+  get cursor()         {
+    return this.cursorValue;
+  }
+
+  get presenceState()                {
+    return this.presence.state;
+  }
+
+  status()             {
+    return {
+      mode: 'cloud',
+      connection: this.state,
+      cursor: this.cursorValue,
+      outbox: this.store.outboxCount(),
+      hubUrl: this.repo.webUrl,
+      cloud: {
+        provider: this.options.cloud.provider,
+        owner: this.options.cloud.owner,
+        repo: this.options.cloud.repo,
+        ...(this.branchValue !== null ? { branch: this.branchValue } : {}),
+      },
+      backoffMs: this.backoffMs,
+      reconnects: this.reconnectCount,
+      lastError: this.lastError ?? this.lastWriteError,
+    };
+  }
+
+  onEvent(listener                            )             {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  setPresence(next               )       {
+    this.presence.setState(next);
+    this.presence.heartbeat();
+    try {
+      this.store.setPresence(this.presence.row());
+    } catch {
+      // 本地写不进去不影响同步
+    }
+    void this.publishPresence();
+  }
+
+  async start()                {
+    if (this.running) return;
+    this.running = true;
+    this.log.info('团队仓库同步启动', {
+      repo: this.repo.webUrl,
+      provider: this.options.cloud.provider,
+    });
+    this.eventLog.restore?.(this.options.projectId);
+    this.loopPromise = this.loop();
+    this.heartbeatTimer = setInterval(() => {
+      this.presence.heartbeat();
+      if (this.state === 'connected') void this.publishPresence();
+    }, this.heartbeatMs);
+    if (typeof this.heartbeatTimer.unref === 'function') this.heartbeatTimer.unref();
+  }
+
+  async waitConnected(timeoutMs = 5_000)                   {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (this.state === 'connected') return true;
+      await sleep(50);
+    }
+    return this.state === 'connected';
+  }
+
+  async stop()                {
+    if (!this.running && this.loopPromise === null) return;
+    this.running = false;
+    this.wake();
+    if (this.heartbeatTimer !== null) clearInterval(this.heartbeatTimer);
+    this.heartbeatTimer = null;
+    this.presence.setConnection('disconnected');
+    try {
+      this.store.setPresence(this.presence.row());
+    } catch {
+      // 忽略
+    }
+    // 下线尽量告诉队友（最多等 800ms，不阻塞退出）
+    await Promise.race([this.publishPresence(), sleep(800)]);
+    if (this.loopPromise !== null) {
+      await Promise.race([this.loopPromise, sleep(2_000)]);
+    }
+    this.state = 'disconnected';
+  }
+
+  async pushOutbox()                                             {
+    if (!this.running) return { pushed: 0, blobs: 0 };
+    return this.runExclusive(async () => {
+      await this.ensureInit();
+      return this.flushOwnUnlocked();
+    });
+  }
+
+  async pullOnce()                              {
+    if (!this.running) return { pulled: 0 };
+    try {
+      await this.ensureInit();
+    } catch (error) {
+      this.lastError = (error         ).message;
+      return { pulled: 0 };
+    }
+    const pulled = await this.runExclusive(async () => {
+      const count = await this.pollEventsUnlocked();
+      await this.retryPendingUnlocked('补拉后');
+      await this.pollPresenceUnlocked();
+      return count;
+    });
+    // 加入快路径：只等最新快照的清单+内容；历史快照的内容在后台继续补。
+    await this.waitForLatestSnapshot();
+    return { pulled };
+  }
+
+  async ensureBlobs(hashes          )                    {
+    if (hashes.length === 0) return [];
+    await this.ensureInit();
+    const result = await this.blobSync.pull(hashes);
+    return result.failed;
+  }
+
+  /* ------------------------------ 主循环 ----------------------------- */
+
+          async loop()                {
+    while (this.running) {
+      try {
+        await this.ensureInit();
+        await this.runExclusive(() => this.tickUnlocked());
+        this.markConnected();
+        this.backoffMs = this.baseBackoffMs;
+        await this.wait(this.pollMs);
+      } catch (error) {
+        this.lastError = (error         ).message;
+        if (!this.running) break;
+        this.log.warn('团队仓库同步失败', { error: this.lastError });
+        this.markDisconnected();
+        this.reconnectCount += 1;
+        await this.wait(this.backoffMs);
+        this.backoffMs = Math.min(this.backoffMs * 2, this.maxBackoffMs);
+      }
+    }
+  }
+
+          async tickUnlocked()                {
+    await this.seedIfNeededUnlocked();
+    await this.pollEventsUnlocked();
+    await this.retryPendingUnlocked('心跳');
+    await this.pollPresenceUnlocked();
+    await this.flushOwnUnlocked();
+  }
+
+          markConnected()       {
+    this.lastError = null;
+    if (this.state === 'connected') return;
+    this.state = 'connected';
+    this.presence.setConnection('connected');
+    this.log.info('团队仓库已连接', { repo: this.repo.webUrl });
+    void this.publishPresence();
+  }
+
+          markDisconnected()       {
+    const wasConnected = this.state === 'connected';
+    this.state = 'disconnected';
+    this.presence.setConnection('disconnected');
+    if (wasConnected) void this.publishPresence();
+  }
+
+  /* ------------------------------ 初始化 ----------------------------- */
+
+          async ensureInit()                {
+    if (this.initialized) return;
+    if (this.initPromise === null) this.initPromise = this.initInternal();
+    try {
+      await this.initPromise;
+    } catch (error) {
+      this.initPromise = null;
+      throw error;
+    }
+  }
+
+          async initInternal()                {
+    const info = await this.repo.probe();
+    this.branchValue = info.branch;
+    try {
+      const rawSeen = this.metaGet('seen');
+      const parsed = rawSeen === null ? [] : (JSON.parse(rawSeen)           );
+      if (Array.isArray(parsed)) {
+        this.seenFiles = new Set(parsed.filter((item)                 => typeof item === 'string'));
+      }
+    } catch {
+      this.seenFiles = new Set();
+    }
+    this.ownCursor = Number(this.metaGet('ownCursor') ?? '0') || 0;
+    this.seeded = this.metaGet('seeded') === '1';
+    this.initialized = true;
+    this.log.info('团队仓库已就绪', { repo: this.repo.webUrl, branch: info.branch });
+  }
+
+          metaKey(name        )         {
+    return `cloud:${this.repoKey}:${this.options.projectId}:${name}`;
+  }
+
+          metaGet(name        )                {
+    try {
+      return typeof this.store.getMeta === 'function' ? this.store.getMeta(this.metaKey(name)) : null;
+    } catch {
+      return null;
+    }
+  }
+
+          metaSet(name        , value        )       {
+    try {
+      if (typeof this.store.setMeta === 'function') this.store.setMeta(this.metaKey(name), value);
+    } catch {
+      // 忽略
+    }
+  }
+
+          saveSeen()       {
+    this.metaSet('seen', JSON.stringify([...this.seenFiles]));
+  }
+
+  /* ------------------------------ 事件读取 ----------------------------- */
+
+          async pollEventsUnlocked()                  {
+    let pulled = 0;
+    let page = 1;
+    for (;;) {
+      const commits = await this.repo.listCommits({ path: 'events', perPage: 100, page });
+      if (commits.length === 0) break;
+      let newOnPage = 0;
+      let sawSeen = false;
+      for (const commit of commits) {
+        const path = eventPathFromCommit(commit.message);
+        if (path === null) continue;
+        if (this.seenFiles.has(path)) {
+          sawSeen = true;
+          continue;
+        }
+        if (!this.running) return pulled;
+        const data = await this.repo.readFile(path);
+        if (data === null) {
+          this.seenFiles.add(path);
+          continue;
+        }
+        for (const line of data.toString('utf8').split('\n')) {
+          if (line.trim() === '') continue;
+          let event           ;
+          try {
+            event = JSON.parse(line)             ;
+          } catch {
+            this.log.warn('团队仓库事件行不是合法 JSON，已跳过', { path });
+            continue;
+          }
+          if (this.handleEvent(event)) pulled += 1;
+        }
+        this.seenFiles.add(path);
+        newOnPage += 1;
+      }
+      if (newOnPage > 0) this.saveSeen();
+      if (commits.length < 100) break;
+      if (this.initialSyncDone) {
+        // 增量：新提交一定在最新页顶部；一旦遇到已见过的文件，更旧的就都见过了
+        if (sawSeen || newOnPage === 0) break;
+      } else if (newOnPage === 0 && sawSeen) {
+        // 首次同步：翻页到没有新东西/页尾
+        break;
+      }
+      page += 1;
+      if (page > 200) break;
+    }
+    this.initialSyncDone = true;
+    this.startSnapshotPulls();
+    return pulled;
+  }
+
+          handleEvent(event           )          {
+    if (!isRecord(event) || event.projectId !== this.options.projectId) return false;
+    let isNew = false;
+    try {
+      isNew = this.eventLog.appendRemote(event);
+    } catch (error) {
+      this.log.warn('团队仓库事件落库失败', { eventId: (event                         ).eventId, error: (error         ).message });
+      return false;
+    }
+    if (event.lamport > this.cursorValue) {
+      this.cursorValue = event.lamport;
+      this.store.setCursor(this.options.projectId, this.cursorValue);
+    }
+    if (!isNew) return false;
+    if (event.type === EV.SNAPSHOT_CREATED) this.rememberSnapshotEvent(event);
+    for (const listener of this.listeners) {
+      try {
+        listener(event);
+      } catch (error) {
+        this.log.error('事件监听器抛错', { error: (error         ).message });
+      }
+    }
+    return true;
+  }
+
+  /** 记下快照事件，等本轮事件读完后按"最新优先"安排拉取。 */
+          rememberSnapshotEvent(event           )       {
+    const payload = (event.payload ?? {})                                                    ;
+    if (typeof payload.snapshotId !== 'string' || typeof payload.manifestHash !== 'string') return;
+    if (event.lamport > this.latestSnapshotLamport) {
+      this.latestSnapshotLamport = event.lamport;
+      this.latestSnapshotId = payload.snapshotId;
+    }
+    this.pendingSnapshotEvents.set(payload.snapshotId, event);
+  }
+
+  /**
+   * 本轮收到的快照事件：最新的一份立刻开始拉；
+   * 其余的等最新这份完成后在后台拉（加入快路径不阻塞）。
+   */
+          startSnapshotPulls()       {
+    if (this.pendingSnapshotEvents.size === 0) return;
+    const events = [...this.pendingSnapshotEvents.values()].sort(
+      (a, b) => b.lamport - a.lamport || b.createdAt - a.createdAt,
+    );
+    this.pendingSnapshotEvents.clear();
+    const newest = events[0] ;
+    const newestPull = this.startSnapshotPull(newest);
+    const rest = events.slice(1);
+    const startRest = ()       => {
+      if (!this.running) return;
+      for (const event of rest) this.startSnapshotPull(event);
+    };
+    if (newestPull === undefined) startRest();
+    else void newestPull.finally(startRest);
+  }
+
+          startSnapshotPull(event           )                            {
+    const payload = (event.payload ?? {})                                                  ;
+    if (typeof payload.snapshotId !== 'string' || typeof payload.manifestHash !== 'string') return undefined;
+    if (this.store.getSnapshot(this.options.projectId, payload.snapshotId) !== null) return undefined;
+    const existing = this.snapshotPulls.get(payload.snapshotId);
+    if (existing !== undefined) return existing;
+    const snapshotId = payload.snapshotId;
+    const pull = this.pullSnapshot(event)
+      .catch((error         ) => {
+        this.log.warn('拉取团队仓库快照失败', { error: (error         ).message });
+      })
+      .finally(() => {
+        this.snapshotPulls.delete(snapshotId);
+      });
+    this.snapshotPulls.set(snapshotId, pull);
+    return pull;
+  }
+
+  /** 加入快路径：等最新快照的内容落地（最多追三轮，防止等待期间又来了更新的快照）。 */
+          async waitForLatestSnapshot()                {
+    for (let round = 0; round < 3; round += 1) {
+      const id = this.latestSnapshotId;
+      if (id === null) return;
+      const pull = this.snapshotPulls.get(id);
+      if (pull === undefined) return;
+      await Promise.allSettled([pull]);
+    }
+  }
+
+          async pullSnapshot(event           )                {
+    const payload = (event.payload ?? {})                                                  ;
+    if (typeof payload.snapshotId !== 'string' || typeof payload.manifestHash !== 'string') return;
+    if (this.store.getSnapshot(this.options.projectId, payload.snapshotId) !== null) return;
+    const data = await this.getBlobSafe(payload.manifestHash);
+    if (data === null) {
+      this.log.warn('团队仓库缺清单 blob，稍后重试', { snapshotId: payload.snapshotId });
+      this.rememberPending(payload.snapshotId, payload.manifestHash);
+      return;
+    }
+    this.pendingManifests.delete(payload.snapshotId);
+    this.storeManifest(payload.snapshotId, data);
+    const manifest = JSON.parse(data.toString('utf8'))            ;
+    await this.blobSync.pull(manifestHashes(manifest));
+  }
+
+          storeManifest(snapshotId        , data        )       {
+    const manifest = JSON.parse(data.toString('utf8'))     
+                                
+                            
+                     
+                      
+                        
+                                                                          
+     ;
+    this.store.putSnapshot(this.options.projectId, { ...manifest, snapshotId: manifest.snapshotId ?? snapshotId });
+  }
+
+          rememberPending(snapshotId        , manifestHash        )       {
+    if (this.pendingManifests.has(snapshotId)) return;
+    this.pendingManifests.set(snapshotId, manifestHash);
+    const delays = [800, 2_000, 5_000];
+    delays.forEach((delay) => {
+      const timer = setTimeout(() => {
+        if (!this.running) return;
+        void this.runExclusive(() => this.retryPendingUnlocked('退避重试')).catch(() => undefined);
+      }, delay);
+      if (typeof timer.unref === 'function') timer.unref();
+    });
+  }
+
+          async retryPendingUnlocked(reason        )                  {
+    if (this.pendingManifests.size === 0) return 0;
+    let recovered = 0;
+    for (const [snapshotId, manifestHash] of Array.from(this.pendingManifests.entries())) {
+      if (this.store.getSnapshot(this.options.projectId, snapshotId) !== null) {
+        this.pendingManifests.delete(snapshotId);
+        continue;
+      }
+      const data = await this.getBlobSafe(manifestHash);
+      if (data === null) continue;
+      this.pendingManifests.delete(snapshotId);
+      this.storeManifest(snapshotId, data);
+      const manifest = JSON.parse(data.toString('utf8'))            ;
+      const result = await this.blobSync.pull(manifestHashes(manifest));
+      if (result.failed.length > 0) {
+        this.log.warn('快照内容仍有缺失', { snapshotId, missing: result.failed.length, reason });
+      }
+      recovered += 1;
+      this.log.info('补齐团队仓库快照清单', { snapshotId, reason });
+    }
+    return recovered;
+  }
+
+          async getBlobSafe(hash        )                         {
+    try {
+      return await this.blobSyncPullOne(hash);
+    } catch {
+      return null;
+    }
+  }
+
+  /** 通过 BlobSync 的通道拉单个内容（用于清单）。 */
+          async blobSyncPullOne(hash        )                         {
+    if (this.cas.has(hash)) return this.cas.get(hash);
+    const failed = await this.blobSync.pull([hash]);
+    if (failed.failed.length > 0 || !this.cas.has(hash)) return null;
+    return this.cas.get(hash);
+  }
+
+  /* ------------------------------ 事件写入 ----------------------------- */
+
+          listEventsFrom(startLamport        , filter                                )              {
+    const out              = [];
+    const seen = new Set        ();
+    let cursor = Math.max(0, Math.floor(startLamport));
+    for (let page = 0; page < 200; page += 1) {
+      const rows = this.store.eventsSince(this.options.projectId, cursor, 500);
+      if (rows.length === 0) break;
+      for (const event of rows) {
+        if (seen.has(event.eventId)) continue;
+        seen.add(event.eventId);
+        if (filter === undefined || filter(event)) out.push(event);
+      }
+      if (rows.length < 500) break;
+      const last = rows[rows.length - 1] ;
+      const next = Math.max(cursor, last.lamport - 1);
+      if (next === cursor) break;
+      cursor = next;
+    }
+    return out;
+  }
+
+          collectOwnEvents()              {
+    return this.listEventsFrom(this.ownCursor, (event) => event.origin === this.options.nodeId && event.lamport > this.ownCursor);
+  }
+
+          collectAllEvents()              {
+    return this.listEventsFrom(0);
+  }
+
+          splitBatches(events             )                {
+    const batches                = [];
+    let current              = [];
+    let bytes = 0;
+    for (const event of events) {
+      const size = Buffer.byteLength(JSON.stringify(event), 'utf8') + 1;
+      if (current.length > 0 && (current.length >= OWN_BATCH_EVENTS || bytes + size > OWN_BATCH_BYTES)) {
+        batches.push(current);
+        current = [];
+        bytes = 0;
+      }
+      current.push(event);
+      bytes += size;
+    }
+    if (current.length > 0) batches.push(current);
+    return batches;
+  }
+
+          async pushSnapshotBlobs(events             )                  {
+    let pushed = 0;
+    for (const event of events) {
+      for (const manifest of manifestsInEvent(event, this.store, this.options.projectId)) {
+        const hash = this.cas.putManifest(manifest);
+        const result = await this.blobSync.push([hash, ...manifestHashes(manifest)]);
+        pushed += result.pushed;
+      }
+    }
+    return pushed;
+  }
+
+          async createEventFile(path        , data        )                   {
+    try {
+      await this.repo.createFile(path, data, `${EVENT_PREFIX}${path}`);
+      return true;
+    } catch (error) {
+      try {
+        const remote = await this.repo.readFile(path);
+        if (remote !== null && remote.equals(data)) return true;
+      } catch {
+        // 读不到就按失败处理
+      }
+      this.lastWriteError = `写入团队仓库事件失败：${(error         ).message}`;
+      return false;
+    }
+  }
+
+          async uploadEventBatchesUnlocked(
+    events             ,
+    options                       ,
+  )                                                                     {
+    let pushed = 0;
+    let blobs = 0;
+    for (const batch of this.splitBatches(events)) {
+      if (!this.running) return { pushed, blobs, failure: null };
+      try {
+        blobs += await this.pushSnapshotBlobs(batch);
+      } catch (error) {
+        return { pushed, blobs, failure: `上传内容失败：${(error         ).message}` };
+      }
+      const maxLamport = Math.max(...batch.map((event) => event.lamport));
+      const random = Math.random().toString(36).slice(2, 8);
+      const path = `events/${this.options.nodeId}/${String(maxLamport).padStart(10, '0')}-${Date.now().toString(36)}-${random}.jsonl`;
+      const data = Buffer.from(`${batch.map((event) => JSON.stringify(event)).join('\n')}\n`, 'utf8');
+      const ok = await this.createEventFile(path, data);
+      if (!ok) {
+        return { pushed, blobs, failure: this.lastWriteError ?? '写入团队仓库事件失败' };
+      }
+      this.seenFiles.add(path);
+      this.saveSeen();
+      const own = batch.filter((event) => event.origin === this.options.nodeId);
+      if (own.length > 0) {
+        const maxOwn = Math.max(...own.map((event) => event.lamport));
+        if (maxOwn > this.ownCursor) {
+          this.ownCursor = maxOwn;
+          this.metaSet('ownCursor', String(this.ownCursor));
+        }
+      }
+      if (options.markSent) this.eventLog.markSent(batch.map((event) => event.eventId));
+      pushed += batch.length;
+    }
+    return { pushed, blobs, failure: null };
+  }
+
+          async flushOwnUnlocked()                                             {
+    if (!this.running) return { pushed: 0, blobs: 0 };
+    const own = this.collectOwnEvents();
+    if (own.length === 0) return { pushed: 0, blobs: 0 };
+    const result = await this.uploadEventBatchesUnlocked(own, { markSent: true });
+    if (result.failure !== null) {
+      this.lastWriteError = result.failure;
+      this.log.warn('团队仓库事件推送未完成，稍后重试', { error: result.failure, pushed: result.pushed });
+    } else {
+      this.lastWriteError = null;
+    }
+    return { pushed: result.pushed, blobs: result.blobs };
+  }
+
+  /**
+   * 首次绑定团队仓库时，把本地已有的全部事件（包括从旧 Hub 收到的其他成员事件）上传一次，
+   * 这样即使某个成员暂时没上线，他的历史也不会在新成员的视图里缺一块。
+   * 之后只上传本机 origin 的新事件。
+   */
+          async seedIfNeededUnlocked()                {
+    if (this.seeded) return;
+    if (this.store.eventCount(this.options.projectId) === 0) {
+      this.seeded = true;
+      this.metaSet('seeded', '1');
+      return;
+    }
+    const events = this.collectAllEvents();
+    if (events.length === 0) {
+      this.seeded = true;
+      this.metaSet('seeded', '1');
+      return;
+    }
+    const result = await this.uploadEventBatchesUnlocked(events, { markSent: true });
+    if (result.failure !== null) {
+      this.lastWriteError = result.failure;
+      throw new Error(`把本地历史事件上传到团队仓库失败：${result.failure}`);
+    }
+    this.seeded = true;
+    this.metaSet('seeded', '1');
+    this.log.info('本地历史事件已上传到团队仓库', { events: result.pushed, blobs: result.blobs });
+  }
+
+  /* ------------------------------ 在线心跳 ----------------------------- */
+
+          async publishPresence()                {
+    const row = this.presence.row();
+    try {
+      this.store.setPresence(row);
+    } catch {
+      // 本地写不进去不影响
+    }
+    try {
+      await this.repo.upsertFile(
+        `presence/${this.options.memberId}.json`,
+        Buffer.from(JSON.stringify(row), 'utf8'),
+        `${PRESENCE_PREFIX}${this.options.memberId}`,
+      );
+    } catch (error) {
+      this.lastWriteError = `团队仓库状态上报失败：${(error         ).message}`;
+      this.log.warn('团队仓库状态上报失败', { error: (error         ).message });
+    }
+  }
+
+          async pollPresenceUnlocked()                {
+    const commits = await this.repo.listCommits({ path: 'presence', perPage: 100, page: 1 });
+    const handled = new Set        ();
+    for (const commit of commits) {
+      const memberId = presenceMemberFromCommit(commit.message);
+      if (memberId === null || memberId === this.options.memberId) continue;
+      if (handled.has(memberId)) continue;
+      handled.add(memberId);
+      if (this.presenceShas.get(memberId) === commit.sha) continue;
+      const data = await this.repo.readFile(`presence/${memberId}.json`);
+      if (data === null) continue;
+      try {
+        const row = JSON.parse(data.toString('utf8'))               ;
+        if (!isRecord(row) || row.memberId !== memberId || typeof row.lastSeen !== 'number') continue;
+        this.store.setPresence({
+          memberId: row.memberId,
+          projectId: this.options.projectId,
+          state: row.state === 'away' || row.state === 'busy' ? row.state : 'present',
+          connection: row.connection === 'connected' ? 'connected' : 'disconnected',
+          lastSeen: row.lastSeen,
+        });
+        this.presenceShas.set(memberId, commit.sha);
+      } catch {
+        // 坏行跳过，下轮心跳会再写
+      }
+    }
+  }
+
+  /* ------------------------------ 调度辅助 ----------------------------- */
+
+          runExclusive   (task                  )             {
+    const run = this.chain.then(task, task);
+    this.chain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+          wait(ms        )                {
+    return new Promise((resolve) => {
+      this.waitResolve = resolve;
+      this.waitTimer = setTimeout(() => {
+        this.waitTimer = null;
+        this.waitResolve = null;
+        resolve();
+      }, ms);
+      if (typeof this.waitTimer.unref === 'function') this.waitTimer.unref();
+    });
+  }
+
+          wake()       {
+    if (this.waitTimer !== null) clearTimeout(this.waitTimer);
+    this.waitTimer = null;
+    const resolve = this.waitResolve;
+    this.waitResolve = null;
+    resolve?.();
+  }
+}
