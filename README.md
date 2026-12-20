@@ -31,7 +31,7 @@ dsh plugin --profile web add file:/path/to/dsh-plugin-team-platform
 在 DSH 插件页填：
 
 ```
-https://cdn.jsdelivr.net/gh/Actor-Criticor/dsh-plugin-team-platform@7fef67ff353c9d44ae56ae6d45fb737d223bc0d1/dsh-plugin-team-platform-0.4.2.tgz
+https://cdn.jsdelivr.net/gh/Actor-Criticor/dsh-plugin-team-platform@8e688ed888395943868c550b0ad4a628f4eab7a4/dsh-plugin-team-platform-0.4.3.tgz
 ```
 
 **方式四：npm**（发布后）
