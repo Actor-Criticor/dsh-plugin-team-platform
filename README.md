@@ -53,7 +53,7 @@ dsh plugin --profile web add dsh-plugin-team-platform
 
 DSH 暂不支持插件自动更新：先卸载旧版，再安装新版，然后重启 DSH。
 
-**所有成员必须同一版本**。当前为 **v0.4.4**（2026-12-20）：修复**算力征集队友的 AI 收不到**（`team_inbox.compute`、身份卡、`team_compute_decide`、活跃会话 inject；不自动唤醒模型）。0.4.3 修复恢复旧会话/压缩后 AI 拿不到身份卡与 `team_*` 工具。0.4.2 修复事件因果回放、SSE 即时推送、主干头取错、审批后工作副本假删除、更新仓库不更新已有文件、红点漏亮，并把事件轮询从 15s 提到 8s。0.4.1 修复了 0 字节文件导致 outbox 卡住；旧版请一起升级。Tarball：`dsh-plugin-team-platform-0.4.4.tgz`。
+**所有成员必须同一版本**。当前为 **v0.4.5**（2026-12-20）：修复**在线状态误判**（成员机器时钟差 1–2 分钟导致“心跳一直走、对方却显示离线”；改用 Gitee 服务端提交时间算心跳年龄，双方都要升级）。0.4.4 修复算力征集队友的 AI 收不到（`team_inbox.compute`、身份卡、`team_compute_decide`、活跃会话 inject；不自动唤醒模型）。0.4.3 修复恢复旧会话/压缩后 AI 拿不到身份卡与 `team_*` 工具。0.4.2 修复事件因果回放、SSE 即时推送、主干头取错、审批后工作副本假删除、更新仓库不更新已有文件、红点漏亮，并把事件轮询从 15s 提到 8s。0.4.1 修复了 0 字节文件导致 outbox 卡住；旧版请一起升级。Tarball：`dsh-plugin-team-platform-0.4.5.tgz`。
 
 ## License
 
