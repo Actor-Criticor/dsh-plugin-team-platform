@@ -53,7 +53,7 @@ dsh plugin --profile web add dsh-plugin-team-platform
 
 DSH 暂不支持插件自动更新：先卸载旧版，再安装新版，然后重启 DSH。
 
-**所有成员必须同一版本**。当前为 **v0.4.2**（2026-12-20）：修复事件因果回放、SSE 即时推送、主干头取错、审批后工作副本假删除、更新仓库不更新已有文件、红点漏亮，并把事件轮询从 15s 提到 8s。0.4.1 修复了 0 字节文件导致 outbox 卡住；旧版请一起升级。Tarball：`dsh-plugin-team-platform-0.4.2.tgz`。
+**所有成员必须同一版本**。当前为 **v0.4.3**（2026-12-20）：修复**恢复旧会话/压缩后 AI 拿不到身份卡与 `team_*` 工具**的问题（DSH runtime context 按 agent 注册，恢复会话必须重新注入）。0.4.2 修复事件因果回放、SSE 即时推送、主干头取错、审批后工作副本假删除、更新仓库不更新已有文件、红点漏亮，并把事件轮询从 15s 提到 8s。0.4.1 修复了 0 字节文件导致 outbox 卡住；旧版请一起升级。Tarball：`dsh-plugin-team-platform-0.4.3.tgz`。
 
 ## License
 
