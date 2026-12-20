@@ -14,7 +14,7 @@ import { EV } from '../../packages/protocol/events.js';
 import { CONFLICT_ACTION_LABELS } from '../../packages/protocol/contracts.js';
 import { SubmitError } from '../../packages/core/submit.js';
 import { foldCompute, postComputeRequest, decideComputeRequest, cancelComputeRequest, revokeComputeLease } from './center.js';
-                                              
+                                                                  
                                                 
 import { unifiedDiff } from './diff.js';
 import { isValidPresence } from '../../packages/sync/presence.js';
@@ -142,6 +142,7 @@ export function buildStatus(deps          )                          {
   const inbox = state.submit === null ? emptyInbox() : state.submit.inbox(deps.config.memberId);
   const pending = projectId === null ? [] : deps.store.listSubmissions(projectId, 'pending');
   const conflicts = projectId === null ? [] : deps.store.listConflicts(projectId, 'open');
+  const computeInbox = pendingComputeForMe(deps);
   return {
     ok: true,
     node: {
@@ -168,16 +169,45 @@ export function buildStatus(deps          )                          {
     members: { total: members.length, online },
     ledger: { total: projectId === null ? 0 : deps.store.listLedger(projectId, 500).length },
     sync: state.sync === null ? { connection: 'disconnected', cursor: 0, outbox: 0 } : state.sync.status(),
-    compute: { enabled: deps.compute?.enabled ?? false, status: deps.compute?.enabled ? deps.compute.status() : null },
-    inbox: { approvals: inbox.needDecision.approvals, conflicts: inbox.needDecision.conflicts, text: inbox.text },
+    compute: {
+      enabled: deps.compute?.enabled ?? false,
+      status: deps.compute?.enabled ? deps.compute.status() : null,
+      requestsForMe: computeInbox.length,
+    },
+    inbox: {
+      approvals: inbox.needDecision.approvals,
+      conflicts: inbox.needDecision.conflicts,
+      compute: computeInbox.length,
+      text: inbox.text,
+    },
     eventCount: projectId === null ? 0 : deps.store.eventCount(projectId),
   };
+}
+
+/** 等我处理的算力征集（别人发的广播/定向给我；不含我自己发的）。 */
+export function pendingComputeForMe(deps          )                       {
+  const state = deps.state();
+  if (state.projectId === null) return [];
+  const memberId = deps.config.memberId;
+  const folded = foldCompute(centerFor(deps).recentEvents(800), memberId, Date.now());
+  return folded.requests.filter(
+    (request) =>
+      request.status === 'pending' &&
+      request.from !== memberId &&
+      (request.to === null || request.to === memberId),
+  );
 }
 
 export function inboxView(deps          )                          {
   const state = deps.state();
   const inbox = state.submit === null ? emptyInbox() : state.submit.inbox(deps.config.memberId);
-  return { ok: true, ...inbox };
+  const compute = pendingComputeForMe(deps);
+  return {
+    ok: true,
+    ...inbox,
+    // 算力征集也要进 AI 的收件箱：否则队友的 AI 不知道有请求，只有人在工作台能点
+    compute: { pending: compute.length, requests: compute },
+  };
 }
 
 export function listChangesView(deps          , limit        )                          {
