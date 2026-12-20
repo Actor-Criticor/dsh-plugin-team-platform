@@ -26,7 +26,15 @@ dsh plugin --profile web add github:Actor-Criticor/dsh-plugin-team-platform
 dsh plugin --profile web add file:/path/to/dsh-plugin-team-platform
 ```
 
-**方式三：npm**（发布后）
+**方式三：tgz 直链（不用 git，本机仍需 pnpm）**
+
+在 DSH 插件页填：
+
+```
+https://cdn.jsdelivr.net/gh/Actor-Criticor/dsh-plugin-team-platform@7fef67ff353c9d44ae56ae6d45fb737d223bc0d1/dsh-plugin-team-platform-0.4.2.tgz
+```
+
+**方式四：npm**（发布后）
 
 ```bash
 dsh plugin --profile web add dsh-plugin-team-platform
